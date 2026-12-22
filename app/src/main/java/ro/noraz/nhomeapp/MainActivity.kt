@@ -32,10 +32,15 @@ import android.widget.TextView
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
+import org.json.JSONObject
 
 /**
  * Nhome shell: on start (and on every network change) look for the Nhome server on the home
@@ -294,14 +299,16 @@ class MainActivity : Activity() {
         val caps = cm.getNetworkCapabilities(net) ?: return null
         val local = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
         if (!local) return null
-        prefs().getString("lan", null)?.let { if (isNhome(it)) return it }
+        val cm2 = CookieManager.getInstance()
+        val token = listOfNotNull(REMOTE, prefs().getString("lan", null)).firstNotNullOfOrNull { sessionOf(cm2.getCookie(it)) }
+        prefs().getString("lan", null)?.let { if (isMine(it, token)) return it }
         val myIp = ipv4(cm.getLinkProperties(net)) ?: return null
         val prefix = myIp.substringBeforeLast('.') + "."
         val pool = Executors.newFixedThreadPool(48)
         try {
             val done = ExecutorCompletionService<String?>(pool)
             val candidates = (1..254).map { "http://$prefix$it:$LAN_PORT/" }.filter { !it.contains("//$myIp:") }
-            candidates.forEach { url -> done.submit { if (isNhome(url)) url else null } }
+            candidates.forEach { url -> done.submit { if (isMine(url, token)) url else null } }
             val deadline = SystemClock.elapsedRealtime() + SCAN_BUDGET_MS
             repeat(candidates.size) {
                 val left = deadline - SystemClock.elapsedRealtime()
@@ -315,6 +322,37 @@ class MainActivity : Activity() {
             pool.shutdownNow()
         }
     }
+
+    /**
+     * The session goes only to the real server: on any other Wi-Fi a machine could pretend to be Nhome. Without a
+     * session (first pairing) there is nothing to protect yet. See Pairing.prove on the server.
+     */
+    private fun isMine(base: String, token: String?): Boolean {
+        if (!isNhome(base)) return false
+        if (token == null) return true
+        var c: HttpURLConnection? = null
+        return try {
+            val h = hex(MessageDigest.getInstance("SHA-256").digest(token.toByteArray()))
+            val id = hex(MessageDigest.getInstance("SHA-256").digest("nhome-id:$h".toByteArray())).take(16)
+            val nonce = hex(ByteArray(16).also { SecureRandom().nextBytes(it) })
+            c = (URL(base + "api/pair/prove?n=$nonce&d=$id").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+                instanceFollowRedirects = false
+            }
+            if (c.responseCode != 200) return false
+            val proof = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optString("proof")
+            val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(h.toByteArray(), "HmacSHA256")) }
+            val want = hex(mac.doFinal("nhome-lan:$nonce:${URL(base).host}".toByteArray()))
+            MessageDigest.isEqual(want.toByteArray(), proof.toByteArray())
+        } catch (e: Exception) {
+            false
+        } finally {
+            c?.disconnect()
+        }
+    }
+
+    private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
     private fun ipv4(lp: LinkProperties?): String? =
         lp?.linkAddresses?.map { it.address }?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.hostAddress
